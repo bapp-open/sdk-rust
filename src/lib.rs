@@ -1,3 +1,6 @@
+#[cfg(feature = "embed")]
+pub mod embed;
+
 use rand::Rng;
 use reqwest::{multipart, Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -422,7 +425,7 @@ impl BappApiClient {
 
     /// Fetch document content (PDF, HTML, JPG, etc.) as bytes.
     ///
-    /// Builds the URL via [`get_document_url`] and performs a plain GET request.
+    /// Builds the URL via [`get_document_url`](Self::get_document_url) and performs a plain GET request.
     /// Returns `Ok(None)` when the record has no view tokens.
     pub async fn get_document_content(
         &self,
@@ -443,7 +446,7 @@ impl BappApiClient {
 
     /// Stream document content directly to a file.
     ///
-    /// Like [`get_document_content`] but streams to `dest` without buffering
+    /// Like [`get_document_content`](Self::get_document_content) but streams to `dest` without buffering
     /// the entire document in memory.
     pub async fn download_document(
         &self,
