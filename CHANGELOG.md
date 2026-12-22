@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.6.1
+
+- File uploads: every SDK now sends a content type with each uploaded file,
+  guessed from the file name (`photo.png` gives `image/png`) and falling back to
+  `application/octet-stream`, so servers that accept files by type (`image/*`)
+  no longer refuse them. A content type given by the caller is kept.
+- Python, Go, Dart, C# and PHP carry the same extension table; Rust guesses
+  with the `mime_guess` crate. The extensions png, jpg, jpeg, gif, webp, svg,
+  heic, pdf, xlsx, csv and zip give the same type in all six.
+- A content type with a line break in it is refused and nothing is sent: an
+  error in Go, `ValueError` in Python, `InvalidArgumentException` in PHP.
+- Rust: new `upload` method with `UploadFile` (a file path or in-memory bytes,
+  an optional file name and content type) and `UploadError`; a file that cannot
+  be read is returned as `UploadError::Io` and nothing is sent.
+  `request_multipart` now sends the content type too, but it still panics on a
+  file that cannot be read: use `upload` to get an error instead.
+- Python: file objects, byte strings and `(filename, file)` tuples get the
+  guessed content type; a content type given in the tuple is kept. Extensions
+  outside the SDK's table are looked up with `mimetypes`.
+- Go: new `File.ContentType` field to set the content type. Unkeyed
+  `bapp.File{...}` literals no longer compile: name the fields
+  (`bapp.File{Name: ..., Reader: ...}`). Extensions outside the SDK's table are
+  looked up with `mime.TypeByExtension`.
+- Dart: new `BappFile` (`BappFile.fromPath`, `BappFile.fromBytes`) for a file
+  name and a content type; a bare `List<int>` is now sent as a file named after
+  its field instead of a text field. New dependency `http_parser`.
+- C#: `BappFile` guesses the content type when none is given (it used to send
+  `application/octet-stream`).
+- PHP: the MIME type of a `CURLFile` is sent; the SDK sets the content type of
+  every file itself, from its own table, and asks `guzzlehttp/psr7` only about
+  other extensions; a file or stream without a file name (`php://memory`,
+  `data:`) is sent as a file named after its field instead of a text field; a
+  file that cannot be opened throws a `RuntimeException` instead of sending an
+  empty field; a folder is refused with a clear message; a file name or a
+  field name with a line break in it throws an `InvalidArgumentException` and
+  nothing is sent.
+
 ## 0.6.0
 
 - Embed token verification (`verify_embed_token` / `VerifyEmbedToken` /

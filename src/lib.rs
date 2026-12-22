@@ -5,7 +5,8 @@ use rand::Rng;
 use reqwest::{multipart, Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::Path;
+use std::fmt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use url::Url;
 use tokio::fs;
@@ -19,6 +20,165 @@ pub struct PagedList {
     pub count: i64,
     pub next: Option<String>,
     pub previous: Option<String>,
+}
+
+/// A file to upload with [`BappApiClient::upload`].
+///
+/// The content type sent with the file is the one set with
+/// [`with_content_type`](Self::with_content_type); without it, it is guessed
+/// from the file name (`photo.png` gives `image/png`) and falls back to
+/// `application/octet-stream`.
+#[derive(Clone)]
+pub struct UploadFile {
+    source: UploadSource,
+    file_name: Option<String>,
+    content_type: Option<String>,
+}
+
+#[derive(Clone)]
+enum UploadSource {
+    Path(PathBuf),
+    Bytes(Vec<u8>),
+}
+
+impl UploadFile {
+    /// A file on disk, read when the request is sent. It is sent under the last
+    /// component of `path` as its file name.
+    pub fn from_path(path: impl AsRef<Path>) -> Self {
+        Self {
+            source: UploadSource::Path(path.as_ref().to_path_buf()),
+            file_name: None,
+            content_type: None,
+        }
+    }
+
+    /// In-memory bytes, sent under `file_name`.
+    pub fn from_bytes(file_name: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
+        Self {
+            source: UploadSource::Bytes(bytes.into()),
+            file_name: Some(file_name.into()),
+            content_type: None,
+        }
+    }
+
+    /// Send the file under another name.
+    pub fn with_file_name(mut self, file_name: impl Into<String>) -> Self {
+        self.file_name = Some(file_name.into());
+        self
+    }
+
+    /// Set the content type (MIME type) instead of guessing it from the file name.
+    pub fn with_content_type(mut self, content_type: impl Into<String>) -> Self {
+        self.content_type = Some(content_type.into());
+        self
+    }
+
+    /// The file name sent to the server.
+    pub fn file_name(&self) -> String {
+        if let Some(name) = &self.file_name {
+            return name.clone();
+        }
+        match &self.source {
+            UploadSource::Path(path) => path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string(),
+            UploadSource::Bytes(_) => String::new(),
+        }
+    }
+
+    /// The content type sent to the server.
+    pub fn content_type(&self) -> String {
+        if let Some(content_type) = &self.content_type {
+            return content_type.clone();
+        }
+        mime_guess::from_path(self.file_name())
+            .first_raw()
+            .unwrap_or("application/octet-stream")
+            .to_string()
+    }
+
+    async fn to_part(&self) -> Result<multipart::Part, UploadError> {
+        let bytes = match &self.source {
+            UploadSource::Path(path) => fs::read(path).await.map_err(|source| UploadError::Io {
+                path: path.clone(),
+                source,
+            })?,
+            UploadSource::Bytes(bytes) => bytes.clone(),
+        };
+        let content_type = self.content_type();
+        multipart::Part::bytes(bytes)
+            .file_name(self.file_name())
+            .mime_str(&content_type)
+            .map_err(|source| UploadError::InvalidContentType { content_type, source })
+    }
+}
+
+impl fmt::Debug for UploadFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut d = f.debug_struct("UploadFile");
+        match &self.source {
+            UploadSource::Path(path) => d.field("path", path),
+            UploadSource::Bytes(bytes) => d.field("bytes", &bytes.len()),
+        };
+        d.field("file_name", &self.file_name())
+            .field("content_type", &self.content_type())
+            .finish()
+    }
+}
+
+/// Error returned by [`BappApiClient::upload`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum UploadError {
+    /// A file to upload could not be read. Nothing was sent.
+    Io {
+        /// The file that could not be read.
+        path: PathBuf,
+        /// Why it could not be read.
+        source: std::io::Error,
+    },
+    /// The content type set for a file is not a valid MIME type. Nothing was sent.
+    InvalidContentType {
+        /// The content type as given.
+        content_type: String,
+        /// Why it was refused.
+        source: reqwest::Error,
+    },
+    /// The request failed: connection, timeout, an error status or a response
+    /// that is not JSON.
+    Http(reqwest::Error),
+}
+
+impl fmt::Display for UploadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            UploadError::Io { path, source } => {
+                write!(f, "failed to read file {}: {}", path.display(), source)
+            }
+            UploadError::InvalidContentType { content_type, .. } => {
+                write!(f, "invalid content type {:?}", content_type)
+            }
+            UploadError::Http(source) => write!(f, "{}", source),
+        }
+    }
+}
+
+impl std::error::Error for UploadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            UploadError::Io { source, .. } => Some(source),
+            UploadError::InvalidContentType { source, .. } => Some(source),
+            UploadError::Http(source) => Some(source),
+        }
+    }
+}
+
+impl From<reqwest::Error> for UploadError {
+    fn from(source: reqwest::Error) -> Self {
+        UploadError::Http(source)
+    }
 }
 
 /// BAPP Auto API client.
@@ -185,7 +345,47 @@ impl BappApiClient {
     }
 
     /// Send a multipart/form-data request. Use for file uploads.
+    ///
+    /// `fields` are plain text fields, `files` are `(field_name, file)` pairs;
+    /// a field name may repeat to send several files under it. Every file is
+    /// sent with a content type (see [`UploadFile`]). The request is sent once:
+    /// it is not retried.
+    ///
+    /// A file that cannot be read gives [`UploadError::Io`] and nothing is sent.
+    pub async fn upload(
+        &self,
+        method: Method,
+        path: &str,
+        fields: &[(&str, &str)],
+        files: &[(&str, UploadFile)],
+    ) -> Result<Option<Value>, UploadError> {
+        let mut form = multipart::Form::new();
+        for (k, v) in fields {
+            form = form.text(k.to_string(), v.to_string());
+        }
+        for (field, file) in files {
+            form = form.part(field.to_string(), file.to_part().await?);
+        }
+        let req = self.build_request(method, path, None, None);
+        let resp = req.multipart(form).send().await?.error_for_status()?;
+        if resp.status() == StatusCode::NO_CONTENT {
+            return Ok(None);
+        }
+        let data = resp.json::<Value>().await?;
+        Ok(Some(data))
+    }
+
+    /// Send a multipart/form-data request with files read from disk.
     /// `fields` are plain text fields, `files` are `(field_name, file_path)` pairs.
+    ///
+    /// Same as [`upload`](Self::upload) with [`UploadFile::from_path`] for every
+    /// file; prefer `upload`, which also takes in-memory bytes and an explicit
+    /// content type, and returns an error for a file that cannot be read.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a file cannot be read: this method returns `reqwest::Error`,
+    /// which cannot carry that failure.
     pub async fn request_multipart(
         &self,
         method: Method,
@@ -193,24 +393,15 @@ impl BappApiClient {
         fields: &[(&str, &str)],
         files: &[(&str, &str)],
     ) -> Result<Option<Value>, reqwest::Error> {
-        let req = self.build_request(method, path, None, None);
-        let mut form = multipart::Form::new();
-        for (k, v) in fields {
-            form = form.text(k.to_string(), v.to_string());
+        let files: Vec<(&str, UploadFile)> = files
+            .iter()
+            .map(|(field, file_path)| (*field, UploadFile::from_path(file_path)))
+            .collect();
+        match self.upload(method, path, fields, &files).await {
+            Ok(data) => Ok(data),
+            Err(UploadError::Http(err)) => Err(err),
+            Err(err) => panic!("{}", err),
         }
-        for (field, file_path) in files {
-            let path = Path::new(file_path);
-            let filename = path.file_name().unwrap_or_default().to_string_lossy().to_string();
-            let bytes = fs::read(path).await.expect("failed to read file");
-            let part = multipart::Part::bytes(bytes).file_name(filename);
-            form = form.part(field.to_string(), part);
-        }
-        let resp = req.multipart(form).send().await?.error_for_status()?;
-        if resp.status() == StatusCode::NO_CONTENT {
-            return Ok(None);
-        }
-        let data = resp.json::<Value>().await?;
-        Ok(Some(data))
     }
 
     // -- user ---------------------------------------------------------------

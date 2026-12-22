@@ -11,7 +11,7 @@ Add to `Cargo.toml`:
 
 ```toml
 [dependencies]
-bapp-api-client = "0.6.0"
+bapp-api-client = "0.6.1"
 ```
 
 ### 2. Create a client
@@ -117,14 +117,35 @@ When data contains file objects, the client automatically switches from JSON to
 `multipart/form-data`. Mix regular fields and files in the same call:
 
 ```rust
-// Use request_multipart for file uploads
-client.request_multipart(
+use bapp_api_client::UploadFile;
+use reqwest::Method;
+
+// Use upload for file uploads: text fields and files in one request. The
+// content type of a file is guessed from its name (report.pdf gives
+// application/pdf; application/octet-stream when the name says nothing).
+client.upload(
     Method::POST,
     "/content-type/myapp.document/",
-    &[("name", "Report")],        // text fields
-    &[("file", "report.pdf")],    // file fields (field_name, file_path)
+    &[("name", "Report")],                              // text fields
+    &[("file", UploadFile::from_path("report.pdf"))],   // (field_name, file)
+).await?;
+
+// In-memory bytes, an explicit content type, several files under one field
+client.upload(
+    Method::POST,
+    "/content-type/myapp.message/",
+    &[],
+    &[
+        ("files", UploadFile::from_bytes("shot.png", png_bytes)),
+        ("files", UploadFile::from_path("scan.bin").with_content_type("image/png")),
+    ],
 ).await?;
 ```
+
+A file that cannot be read makes `upload` return `UploadError::Io` and nothing
+is sent. `request_multipart(method, path, fields, &[("file", "report.pdf")])`
+is still there for file paths; it sends the same content type but panics on a
+file that cannot be read.
 
 ## Document Views
 
@@ -221,7 +242,7 @@ Turn on the `embed` feature:
 
 ```toml
 [dependencies]
-bapp-api-client = { version = "0.6.0", features = ["embed"] }
+bapp-api-client = { version = "0.6.1", features = ["embed"] }
 ```
 
 ```rust
