@@ -11,7 +11,7 @@ Add to `Cargo.toml`:
 
 ```toml
 [dependencies]
-bapp-api-client = "0.6.1"
+bapp-api-client = "0.6.2"
 ```
 
 ### 2. Create a client
@@ -64,6 +64,21 @@ let client = BappApiClient::new().with_bearer("eyJhbG...").with_tenant("1");
 client.tenant = Some("2".to_string());
 client.app = "wms".to_string();
 ```
+
+`with_http_client` sends the requests with your own `reqwest::Client` (a proxy,
+certificates, a shared connection pool). It keeps its own timeout and its own
+redirect policy; the rule under Redirects is not applied to it.
+
+```rust
+let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
+let client = BappApiClient::new().with_token("your-api-key").with_http_client(http);
+```
+
+### Redirects
+
+A redirect is followed only to the same scheme, host and port, or from `http` to
+`https` on the same host (ports 80 and 443). Any other redirect is an error and
+nothing is sent to the other host: set `host` to the final address of the API.
 
 ## API Reference
 
@@ -242,7 +257,7 @@ Turn on the `embed` feature:
 
 ```toml
 [dependencies]
-bapp-api-client = { version = "0.6.1", features = ["embed"] }
+bapp-api-client = { version = "0.6.2", features = ["embed"] }
 ```
 
 ```rust

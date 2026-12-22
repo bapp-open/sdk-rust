@@ -1,8 +1,9 @@
 #[cfg(feature = "embed")]
 pub mod embed;
 
-use rand::Rng;
-use reqwest::{multipart, Client, Method, StatusCode};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
+use reqwest::{multipart, redirect, Client, Method, Request, RequestBuilder, Response, StatusCode};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
@@ -181,8 +182,93 @@ impl From<reqwest::Error> for UploadError {
     }
 }
 
+/// How many redirects the client built by the SDK follows for one request.
+const MAX_REDIRECTS: usize = 5;
+
+/// Whether a redirect may be followed: to the same scheme, host and port, or
+/// from http on port 80 to https on port 443 of the same host. `Url` has the
+/// host in lower case.
+fn redirect_allowed(from: &Url, to: &Url) -> bool {
+    let is = |url: &Url, scheme: &str, port: u16| {
+        url.scheme() == scheme && url.port_or_known_default() == Some(port)
+    };
+    let upgrade = is(from, "http", 80) && is(to, "https", 443) && from.host_str() == to.host_str();
+    from.origin() == to.origin() || upgrade
+}
+
+/// The HTTP client built by the SDK. Its policy refuses the redirects that are
+/// not allowed and hands the others back to [`BappApiClient::send`], because
+/// reqwest removes `Authorization` when http becomes https. With `last` it
+/// refuses every redirect: the limit is reached.
+fn sdk_client(last: bool) -> Result<Client, reqwest::Error> {
+    let policy = redirect::Policy::custom(move |attempt| {
+        let from = attempt.previous().last();
+        if !from.is_some_and(|from| redirect_allowed(from, attempt.url())) {
+            let target = attempt.url().origin().ascii_serialization();
+            attempt.error(format!(
+                "refused a redirect to {target}: only redirects to the same scheme, host and port, \
+                 or from http to https on the same host, are followed"
+            ))
+        } else if last {
+            attempt.error(format!("more than {MAX_REDIRECTS} redirects"))
+        } else {
+            attempt.stop()
+        }
+    });
+    Client::builder()
+        .timeout(Duration::from_secs(30))
+        .redirect(policy)
+        .referer(false)
+        .build()
+}
+
+/// Where an answer redirects to, if it is a redirect that may be followed.
+fn redirect_target(response: &Response) -> Option<Url> {
+    if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    let location = response.headers().get(LOCATION)?.to_str().ok()?;
+    let target = response.url().join(location).ok()?;
+    redirect_allowed(response.url(), &target).then_some(target)
+}
+
+/// How long to wait before the retry after `attempt`: exponential, with jitter,
+/// at most 10 seconds.
+fn backoff(attempt: usize) -> Duration {
+    let seconds = 2f64.powi(attempt as i32) + rand::random::<f64>();
+    Duration::from_secs_f64(seconds.min(10.0))
+}
+
 /// BAPP Auto API client.
-#[derive(Debug)]
+///
+/// A clone is cheap and shares the connection pool of the original, also when
+/// it is then given another bearer, tenant or app:
+///
+/// ```
+/// # use bapp_api_client::BappApiClient;
+/// let client = BappApiClient::new().with_bearer("token-a").with_tenant("1");
+/// let other = client.clone().with_bearer("token-b").with_tenant("2");
+/// ```
+///
+/// # Retries
+///
+/// Connection errors, 429 and 5xx answers are retried up to 3 times (see
+/// [`with_max_retries`](Self::with_max_retries)), whatever the HTTP method:
+/// GET, OPTIONS, POST, PUT, PATCH and DELETE. A POST whose answer was lost may
+/// therefore run twice on the server; `with_max_retries(0)` turns retries off.
+/// [`upload`](Self::upload), [`request_multipart`](Self::request_multipart),
+/// [`get_document_content`](Self::get_document_content) and
+/// [`download_document`](Self::download_document) are sent once.
+///
+/// # Redirects
+///
+/// Redirects are followed only to the same scheme, host and port, or from
+/// `http` (port 80) to `https` (port 443) on the same host, at most 5 for one
+/// request. Any other redirect is an error ([`reqwest::Error::is_redirect`],
+/// with the reason in its source), is not retried, and nothing is sent to the
+/// other host. A client given with [`with_http_client`](Self::with_http_client)
+/// keeps its own policy.
+#[derive(Clone)]
 pub struct BappApiClient {
     pub host: String,
     pub tenant: Option<String>,
@@ -190,7 +276,27 @@ pub struct BappApiClient {
     auth_header: Option<String>,
     user_agent: Option<String>,
     max_retries: usize,
+    /// Set on every request; `None` leaves the timeout of `client`.
+    timeout: Option<Duration>,
     client: Client,
+    /// Whether `client` is the one built by the SDK, see [`sdk_client`].
+    own_client: bool,
+}
+
+/// Written by hand so that the credential is never printed. `client` is left
+/// out: one given by the caller may have credentials in its default headers.
+impl fmt::Debug for BappApiClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BappApiClient")
+            .field("host", &self.host)
+            .field("tenant", &self.tenant)
+            .field("app", &self.app)
+            .field("auth_header", &self.auth_header.as_ref().map(|_| "<redacted>"))
+            .field("user_agent", &self.user_agent)
+            .field("max_retries", &self.max_retries)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl BappApiClient {
@@ -203,10 +309,9 @@ impl BappApiClient {
             auth_header: None,
             user_agent: None,
             max_retries: 3,
-            client: Client::builder()
-                .timeout(Duration::from_secs(30))
-                .build()
-                .expect("failed to build HTTP client"),
+            timeout: None,
+            client: sdk_client(false).expect("failed to build HTTP client"),
+            own_client: true,
         }
     }
 
@@ -246,16 +351,33 @@ impl BappApiClient {
         self
     }
 
-    /// Set the HTTP client timeout.
+    /// Set the timeout of each request (30 seconds by default).
+    ///
+    /// The HTTP client and its connections are kept. It also takes the place of
+    /// the timeout of a client given with [`with_http_client`](Self::with_http_client).
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.client = Client::builder()
-            .timeout(timeout)
-            .build()
-            .expect("failed to build HTTP client");
+        self.timeout = Some(timeout);
         self
     }
 
-    /// Set the maximum number of retries on transient errors.
+    /// Send the requests with `client` instead of the one built by the SDK, for
+    /// a proxy, certificates, or a connection pool shared with other code.
+    ///
+    /// The client is used as it is. Its timeout applies unless
+    /// [`with_timeout`](Self::with_timeout) is called (a `reqwest::Client` has
+    /// none by default), and so does its redirect policy: the default policy of
+    /// reqwest follows redirects to other hosts and sends them the tenant and
+    /// app headers and, on 307 and 308, the body. Configure it with
+    /// `reqwest::redirect::Policy` if the server may redirect.
+    pub fn with_http_client(mut self, client: Client) -> Self {
+        self.client = client;
+        self.own_client = false;
+        self
+    }
+
+    /// Set the maximum number of retries on connection errors, 429 and 5xx
+    /// answers (3 by default). It applies to every HTTP method, POST included;
+    /// 0 turns retries off.
     pub fn with_max_retries(mut self, n: usize) -> Self {
         self.max_retries = n;
         self
@@ -267,81 +389,134 @@ impl BappApiClient {
         path: &str,
         params: Option<&[(&str, &str)]>,
         extra_headers: Option<&[(&str, &str)]>,
-    ) -> reqwest::RequestBuilder {
+    ) -> RequestBuilder {
         let url = format!("{}{}", self.host, path);
         let mut req = self.client.request(method, &url);
         if let Some(p) = params {
             req = req.query(p);
         }
+        if let Some(timeout) = self.timeout {
+            req = req.timeout(timeout);
+        }
+
+        let mut headers: Vec<(&str, &str)> = Vec::new();
         if let Some(ua) = &self.user_agent {
-            req = req.header("User-Agent", ua);
+            headers.push(("User-Agent", ua));
         }
         if let Some(auth) = &self.auth_header {
-            req = req.header("Authorization", auth);
+            headers.push(("Authorization", auth));
         }
         if let Some(t) = &self.tenant {
-            req = req.header("x-tenant-id", t);
+            headers.push(("x-tenant-id", t));
         }
-        req = req.header("x-app-slug", &self.app);
-        if let Some(extra) = extra_headers {
-            for (k, v) in extra {
-                req = req.header(*k, *v);
+        headers.push(("x-app-slug", &self.app));
+        headers.extend_from_slice(extra_headers.unwrap_or_default());
+
+        // `insert` replaces: a header of this request takes the place of the default.
+        let mut map = HeaderMap::new();
+        for (name, value) in headers {
+            match (HeaderName::try_from(name), HeaderValue::try_from(value)) {
+                (Ok(name), Ok(value)) => {
+                    map.insert(name, value);
+                }
+                // Not a valid header: the builder keeps the error and `send` returns it.
+                _ => req = req.header(name, value),
             }
         }
-        req
+        req.headers(map)
     }
 
-    async fn request(
+    /// Send a request once. With the client built by the SDK, follow the
+    /// redirects that are allowed, with the same headers; 303, and 301 and 302
+    /// for a POST, become a GET without a body.
+    async fn send(&self, request: RequestBuilder) -> Result<Response, reqwest::Error> {
+        if !self.own_client {
+            return request.send().await;
+        }
+        let (mut client, request) = request.build_split();
+        let mut request = request?;
+        let mut redirects = 0;
+        loop {
+            let repeat = request.try_clone();
+            let (method, headers) = (request.method().clone(), request.headers().clone());
+            let timeout = request.timeout().copied();
+
+            let response = client.execute(request).await?;
+            let Some(target) = redirect_target(&response) else {
+                return Ok(response);
+            };
+            let without_body = match response.status().as_u16() {
+                303 => true,
+                301 | 302 => method == Method::POST,
+                _ => false,
+            };
+            request = if without_body {
+                let method = if method == Method::HEAD { method } else { Method::GET };
+                let mut next = Request::new(method, target);
+                *next.headers_mut() = headers;
+                next.headers_mut().remove(CONTENT_TYPE);
+                next.headers_mut().remove(CONTENT_LENGTH);
+                *next.timeout_mut() = timeout;
+                next
+            } else if let Some(mut next) = repeat {
+                *next.url_mut() = target;
+                next
+            } else {
+                // A multipart body cannot be sent again.
+                return Ok(response);
+            };
+            redirects += 1;
+            if redirects == MAX_REDIRECTS {
+                client = sdk_client(true)?;
+            }
+        }
+    }
+
+    /// Send a request, with retries, and decode the JSON answer. `None` for 204.
+    async fn request<T: DeserializeOwned>(
         &self,
         method: Method,
         path: &str,
         params: Option<&[(&str, &str)]>,
         body: Option<&Value>,
         extra_headers: Option<&[(&str, &str)]>,
-    ) -> Result<Option<Value>, reqwest::Error> {
-        let mut rng = rand::rng();
-        let mut last_err = None;
-
-        for attempt in 0..=self.max_retries {
+    ) -> Result<Option<T>, reqwest::Error> {
+        let mut attempt = 0;
+        loop {
             let mut req = self.build_request(method.clone(), path, params, extra_headers);
             if let Some(b) = body {
                 req = req.json(b);
             }
 
-            match req.send().await {
+            match self.send(req).await {
                 Ok(resp) => {
                     let status = resp.status();
-                    if (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
-                        && attempt < self.max_retries
-                    {
-                        let backoff = f64::min(
-                            2f64.powi(attempt as i32) + rng.random::<f64>(),
-                            10.0,
-                        );
-                        sleep(Duration::from_secs_f64(backoff)).await;
-                        continue;
-                    }
-                    let resp = resp.error_for_status()?;
-                    if resp.status() == StatusCode::NO_CONTENT {
-                        return Ok(None);
-                    }
-                    let data = resp.json::<Value>().await?;
-                    return Ok(Some(data));
-                }
-                Err(e) => {
-                    last_err = Some(e);
-                    if attempt < self.max_retries {
-                        let backoff = f64::min(
-                            2f64.powi(attempt as i32) + rng.random::<f64>(),
-                            10.0,
-                        );
-                        sleep(Duration::from_secs_f64(backoff)).await;
-                        continue;
+                    let transient =
+                        status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
+                    if !transient || attempt >= self.max_retries {
+                        let resp = resp.error_for_status()?;
+                        if resp.status() == StatusCode::NO_CONTENT {
+                            return Ok(None);
+                        }
+                        return resp.json::<T>().await.map(Some);
                     }
                 }
+                // A refused redirect would be refused again.
+                Err(e) if e.is_redirect() || attempt >= self.max_retries => return Err(e),
+                Err(_) => {}
             }
+            sleep(backoff(attempt)).await;
+            attempt += 1;
         }
-        Err(last_err.unwrap())
+    }
+
+    /// GET a document URL: no credential, tenant or app header, sent once.
+    async fn fetch_document(&self, url: &str) -> Result<Response, reqwest::Error> {
+        let mut req = self.client.get(url);
+        if let Some(timeout) = self.timeout {
+            req = req.timeout(timeout);
+        }
+        self.send(req).await?.error_for_status()
     }
 
     /// Send a multipart/form-data request. Use for file uploads.
@@ -349,7 +524,9 @@ impl BappApiClient {
     /// `fields` are plain text fields, `files` are `(field_name, file)` pairs;
     /// a field name may repeat to send several files under it. Every file is
     /// sent with a content type (see [`UploadFile`]). The request is sent once:
-    /// it is not retried.
+    /// it is not retried, and it is not repeated after a 307 or 308 redirect,
+    /// also on the same host: that answer is decoded like any other, which
+    /// normally gives a decode error.
     ///
     /// A file that cannot be read gives [`UploadError::Io`] and nothing is sent.
     pub async fn upload(
@@ -367,7 +544,7 @@ impl BappApiClient {
             form = form.part(field.to_string(), file.to_part().await?);
         }
         let req = self.build_request(method, path, None, None);
-        let resp = req.multipart(form).send().await?.error_for_status()?;
+        let resp = self.send(req.multipart(form)).await?.error_for_status()?;
         if resp.status() == StatusCode::NO_CONTENT {
             return Ok(None);
         }
@@ -407,6 +584,8 @@ impl BappApiClient {
     // -- user ---------------------------------------------------------------
 
     /// Get current user profile.
+    ///
+    /// A GET, retried (see [Retries](Self#retries)).
     pub async fn me(&self) -> Result<Option<Value>, reqwest::Error> {
         self.request(
             Method::GET,
@@ -419,6 +598,8 @@ impl BappApiClient {
     // -- app ----------------------------------------------------------------
 
     /// Get app configuration by slug.
+    ///
+    /// A GET, retried (see [Retries](Self#retries)).
     pub async fn get_app(&self, app_slug: &str) -> Result<Option<Value>, reqwest::Error> {
         self.request(
             Method::GET,
@@ -431,6 +612,8 @@ impl BappApiClient {
     // -- entity introspect --------------------------------------------------
 
     /// Get entity list introspect for a content type.
+    ///
+    /// A GET, retried (see [Retries](Self#retries)).
     pub async fn list_introspect(&self, content_type: &str) -> Result<Option<Value>, reqwest::Error> {
         self.request(
             Method::GET,
@@ -441,6 +624,8 @@ impl BappApiClient {
     }
 
     /// Get entity detail introspect for a content type.
+    ///
+    /// A GET, retried (see [Retries](Self#retries)).
     pub async fn detail_introspect(
         &self, content_type: &str, pk: Option<&str>,
     ) -> Result<Option<Value>, reqwest::Error> {
@@ -458,17 +643,22 @@ impl BappApiClient {
     // -- entity CRUD --------------------------------------------------------
 
     /// List entities of a content type. Returns a [PagedList].
+    ///
+    /// A GET, retried like the others (see [Retries](Self#retries)).
+    ///
+    /// The error is not `Send`; to return it from a spawned task, turn it into
+    /// one that is, in the task: `.map_err(|e| e.to_string())`.
     pub async fn list(
         &self, content_type: &str, filters: Option<&[(&str, &str)]>,
     ) -> Result<PagedList, Box<dyn std::error::Error>> {
         let path = format!("/content-type/{}/", content_type);
-        let req = self.build_request(Method::GET, &path, filters, None);
-        let resp = req.send().await?.error_for_status()?;
-        let paged: PagedList = resp.json().await?;
-        Ok(paged)
+        let page = self.request(Method::GET, &path, filters, None, None).await?;
+        page.ok_or_else(|| "the server answered without a page of results (HTTP 204)".into())
     }
 
     /// Get a single entity by content type and ID.
+    ///
+    /// A GET, retried (see [Retries](Self#retries)).
     pub async fn get(
         &self, content_type: &str, id: &str,
     ) -> Result<Option<Value>, reqwest::Error> {
@@ -477,6 +667,10 @@ impl BappApiClient {
     }
 
     /// Create a new entity.
+    ///
+    /// A POST, retried (see [Retries](Self#retries)). A lost
+    /// answer may therefore create the entity twice; `with_max_retries(0)` turns
+    /// retries off.
     pub async fn create(
         &self, content_type: &str, data: Option<&Value>,
     ) -> Result<Option<Value>, reqwest::Error> {
@@ -485,6 +679,8 @@ impl BappApiClient {
     }
 
     /// Full update of an entity.
+    ///
+    /// A PUT, retried (see [Retries](Self#retries)).
     pub async fn update(
         &self, content_type: &str, id: &str, data: Option<&Value>,
     ) -> Result<Option<Value>, reqwest::Error> {
@@ -493,6 +689,8 @@ impl BappApiClient {
     }
 
     /// Partial update of an entity.
+    ///
+    /// A PATCH, retried (see [Retries](Self#retries)).
     pub async fn patch(
         &self, content_type: &str, id: &str, data: Option<&Value>,
     ) -> Result<Option<Value>, reqwest::Error> {
@@ -501,6 +699,8 @@ impl BappApiClient {
     }
 
     /// Delete an entity.
+    ///
+    /// A DELETE, retried (see [Retries](Self#retries)).
     pub async fn delete(
         &self, content_type: &str, id: &str,
     ) -> Result<Option<Value>, reqwest::Error> {
@@ -618,6 +818,8 @@ impl BappApiClient {
     ///
     /// Builds the URL via [`get_document_url`](Self::get_document_url) and performs a plain GET request.
     /// Returns `Ok(None)` when the record has no view tokens.
+    ///
+    /// Sent once, not retried. The error is not `Send`, see [`list`](Self::list).
     pub async fn get_document_content(
         &self,
         record: &Value,
@@ -630,7 +832,7 @@ impl BappApiClient {
             Some(u) => u,
             None => return Ok(None),
         };
-        let resp = self.client.get(&url).send().await?.error_for_status()?;
+        let resp = self.fetch_document(&url).await?;
         let bytes = resp.bytes().await?;
         Ok(Some(bytes.to_vec()))
     }
@@ -639,6 +841,8 @@ impl BappApiClient {
     ///
     /// Like [`get_document_content`](Self::get_document_content) but streams to `dest` without buffering
     /// the entire document in memory.
+    ///
+    /// Sent once, not retried. The error is not `Send`, see [`list`](Self::list).
     pub async fn download_document(
         &self,
         record: &Value,
@@ -652,7 +856,7 @@ impl BappApiClient {
             Some(u) => u,
             None => return Ok(false),
         };
-        let resp = self.client.get(&url).send().await?.error_for_status()?;
+        let resp = self.fetch_document(&url).await?;
         let mut file = tokio::fs::File::create(dest).await?;
         let bytes = resp.bytes().await?;
         file.write_all(&bytes).await?;
@@ -662,17 +866,24 @@ impl BappApiClient {
     // -- tasks --------------------------------------------------------------
 
     /// List all available task codes.
+    ///
+    /// A GET, retried (see [Retries](Self#retries)).
     pub async fn list_tasks(&self) -> Result<Option<Value>, reqwest::Error> {
         self.request(Method::GET, "/tasks", None, None, None).await
     }
 
     /// Get task configuration by code.
+    ///
+    /// An OPTIONS, retried (see [Retries](Self#retries)).
     pub async fn detail_task(&self, code: &str) -> Result<Option<Value>, reqwest::Error> {
         let path = format!("/tasks/{}", code);
         self.request(Method::OPTIONS, &path, None, None, None).await
     }
 
     /// Run a task. Uses GET when no payload, POST otherwise.
+    ///
+    /// Both are retried (see [Retries](Self#retries)). A lost answer may
+    /// therefore run the task twice; `with_max_retries(0)` turns retries off.
     pub async fn run_task(
         &self, code: &str, payload: Option<&Value>,
     ) -> Result<Option<Value>, reqwest::Error> {
@@ -683,6 +894,9 @@ impl BappApiClient {
 
     /// Run a long-running task and poll until finished.
     /// Returns the final task data which includes "file" when the task produces a download.
+    ///
+    /// Starting the task (GET or POST) and the polling GETs are retried, as in
+    /// [`run_task`](Self::run_task). The error is not `Send`, see [`list`](Self::list).
     pub async fn run_task_async(
         &self,
         code: &str,
@@ -730,5 +944,34 @@ impl BappApiClient {
 impl Default for BappApiClient {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redirect_rule() {
+        for (from, to, allowed) in [
+            ("http://a.ro/x", "http://a.ro/y", true),
+            ("https://a.ro:8443/x", "https://a.ro:8443/y", true),
+            ("http://a.ro/x", "https://a.ro/x", true),
+            ("http://a.ro:80/x", "https://a.ro:443/x", true),
+            ("http://a.ro:80/x", "http://a.ro/y", true),
+            ("https://a.ro/x", "https://a.ro:443/y", true),
+            ("http://A.ro/x", "https://a.RO/x", true),
+            ("https://a.ro/x", "http://a.ro/x", false),
+            ("http://a.ro:8080/x", "https://a.ro:8443/x", false),
+            ("http://a.ro:8080/x", "https://a.ro/x", false),
+            ("http://a.ro/x", "https://a.ro:8443/x", false),
+            ("http://a.ro/x", "http://a.ro:8080/x", false),
+            ("https://a.ro/x", "https://b.ro/x", false),
+            ("http://a.ro/x", "https://b.ro/x", false),
+            ("http://a.ro/x", "https://sub.a.ro/x", false),
+        ] {
+            let urls = (Url::parse(from).unwrap(), Url::parse(to).unwrap());
+            assert_eq!(redirect_allowed(&urls.0, &urls.1), allowed, "{from} -> {to}");
+        }
     }
 }

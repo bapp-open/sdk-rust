@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.6.2
+
+- Redirects: every SDK now follows a redirect only to the same scheme, host and
+  port, or from `http` (port 80) to `https` (port 443) on the same host, where
+  the request keeps its credential, tenant and app headers. A redirect to
+  another host used to be followed with the tenant and app headers and, on 307
+  and 308, with the request body (in Dart only the headers); now it is an error,
+  it is not retried and nothing is sent to the other host. This includes the
+  redirects of document downloads. The error is a
+  `requests.exceptions.RequestException` in Python, a
+  `GuzzleHttp\Exception\RequestException` in PHP, an `http.ClientException` in
+  Dart, an `HttpRequestException` in C#, a `reqwest::Error` with `is_redirect()`
+  in Rust and a plain `error` in Go.
+- Two cases are not followed even on the same host, as before: in Dart a write,
+  unless it is a POST answered with 303; in Rust an upload answered with 307 or
+  308, which gives a decode error (also when the redirect is to another host,
+  where nothing is sent).
+- A client supplied by the caller keeps its own redirect policy in Rust
+  (`with_http_client`) and C# (`HttpClient`); in Dart (`httpClient`) the rule
+  above applies to it too.
+- Rust: printing a client with `{:?}` no longer shows the credential. The same
+  for `var_dump` and `print_r` in PHP and for the `fmt` verbs in Go. In PHP
+  `var_export` still shows it.
+- Go: a retry carries the headers and the body of the first attempt. After a
+  dropped connection it used to go out without the credential, the tenant and
+  the body.
+- Rust: the futures of all public async methods are `Send`, so they can be
+  spawned on a multi-thread runtime. `list`, `run_task_async`,
+  `get_document_content` and `download_document` still return
+  `Box<dyn std::error::Error>`, which is not `Send`: convert the error inside the
+  spawned task (`.map_err(|e| e.to_string())`).
+- Rust: the client is `Clone`; a clone shares the connections of the original,
+  also when it is given another bearer, tenant or app. New `with_http_client` to
+  supply a `reqwest::Client`.
+- Rust: `with_timeout` applies to each request and keeps the HTTP client and its
+  connections.
+- Rust: `me` and `get_app` send the `x-app-slug` header once instead of twice.
+- Rust: `list` is retried like the other calls (it used to be sent once), and so
+  are the polls of `run_task_async`. The documentation says which calls are
+  retried; POST still is, and `with_max_retries(0)` turns retries off.
+- Rust: at most 5 redirects are followed for one request (it used to be 10) and
+  no `Referer` header is sent.
+- C#: the credential is sent again after a redirect that is followed.
+- Dart: requests go through `Client.send`; a mock of `httpClient` that answers
+  only `get` or `post` has to answer `send`.
+
 ## 0.6.1
 
 - File uploads: every SDK now sends a content type with each uploaded file,
