@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.3
+
+- Rust: the TLS backend is a feature. `default-tls` is on by default and builds
+  what 0.6.2 built; `default-features = false, features = ["rustls-tls"]` leaves
+  `native-tls` and OpenSSL out. With `default-features = false` alone the crate
+  now has no TLS and `https` requests fail. Needs `reqwest` 0.12.16 or newer.
+- The other SDKs have no change in behaviour.
+
 ## 0.6.2
 
 - Redirects: every SDK now follows a redirect only to the same scheme, host and

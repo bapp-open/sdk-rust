@@ -11,7 +11,16 @@ Add to `Cargo.toml`:
 
 ```toml
 [dependencies]
-bapp-api-client = "0.6.2"
+bapp-api-client = "0.6.3"
+```
+
+The TLS backend is a feature. `default-tls` (on by default) uses the TLS of the
+platform (OpenSSL on Linux). `rustls-tls` uses rustls with the bundled webpki
+root certificates, not the certificates of the system:
+
+```toml
+[dependencies]
+bapp-api-client = { version = "0.6.3", default-features = false, features = ["rustls-tls"] }
 ```
 
 ### 2. Create a client
@@ -257,7 +266,7 @@ Turn on the `embed` feature:
 
 ```toml
 [dependencies]
-bapp-api-client = { version = "0.6.2", features = ["embed"] }
+bapp-api-client = { version = "0.6.3", features = ["embed"] }
 ```
 
 ```rust
